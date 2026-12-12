@@ -1,5 +1,5 @@
 use super::lossless::LosslessDecoder;
-use crate::decoder::DecodingError;
+use crate::decoder::{zeroed, Buffers, DecodingError};
 use byteorder_lite::ReadBytesExt;
 use std::io::{BufRead, Read};
 
@@ -254,6 +254,7 @@ pub(crate) fn read_alpha_chunk<R: BufRead>(
     reader: &mut R,
     width: u16,
     height: u16,
+    buffers: &mut Buffers,
 ) -> Result<AlphaChunk, DecodingError> {
     let info_byte = reader.read_u8()?;
 
@@ -282,18 +283,26 @@ pub(crate) fn read_alpha_chunk<R: BufRead>(
     };
 
     let data = if lossless_compression {
-        let mut decoder = LosslessDecoder::new(reader);
+        // photo-gallery: in the decoder's kept buffers (`buffers`): the lossless decoder, its RGBA and the plane.
+        let mut decoder =
+            LosslessDecoder::with_scratch(reader, std::mem::take(&mut buffers.lossless));
 
-        let mut data = vec![0; usize::from(width) * usize::from(height) * 4];
-        decoder.decode_frame(u32::from(width), u32::from(height), true, &mut data)?;
+        let mut data = zeroed(
+            &mut buffers.argb,
+            usize::from(width) * usize::from(height) * 4,
+        );
+        let result = decoder.decode_frame(u32::from(width), u32::from(height), true, &mut data);
+        buffers.lossless = decoder.into_scratch();
+        result?;
 
-        let mut green = vec![0; usize::from(width) * usize::from(height)];
+        let mut green = zeroed(&mut buffers.alpha, usize::from(width) * usize::from(height));
         for (rgba_val, green_val) in data.chunks_exact(4).zip(green.iter_mut()) {
             *green_val = rgba_val[1];
         }
+        buffers.argb = data;
         green
     } else {
-        let mut framedata = vec![0; width as usize * height as usize];
+        let mut framedata = zeroed(&mut buffers.alpha, width as usize * height as usize);
         reader.read_exact(&mut framedata)?;
         framedata
     };

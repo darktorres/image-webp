@@ -8,8 +8,8 @@ use std::ops::Range;
 
 use crate::extended::{self, get_alpha_predictor, read_alpha_chunk, WebPExtendedInfo};
 
-use super::lossless::LosslessDecoder;
-use super::lossy::Vp8Decoder;
+use super::lossless::{LosslessDecoder, LosslessScratch};
+use super::lossy::{Vp8Decoder, Vp8Scratch};
 
 quick_error! {
     /// Errors that can occur when attempting to decode a WebP image
@@ -308,6 +308,59 @@ pub enum UpsamplingMethod {
     Simple,
 }
 
+/// photo-gallery: what a decoder allocates as it reads an image (the chunk map, the VP8 and lossless decoders'
+/// buffers and tables, the alpha plane, an animation's frame and canvas), kept from one image to the next:
+/// [`WebPDecoder::new_with_scratch`], [`WebPDecoder::into_scratch`]. A decoder reads in them exactly as in new ones.
+#[derive(Default)]
+pub struct Scratch {
+    chunks: HashMap<WebPRiffChunk, Range<u64>>,
+    buffers: Buffers,
+}
+
+impl Scratch {
+    /// Free the buffers that hold more than `bytes`, after an image far larger than the rest.
+    pub fn trim(&mut self, bytes: usize) {
+        let Buffers {
+            vp8,
+            lossless,
+            argb,
+            alpha,
+            frame,
+            canvas,
+        } = &mut self.buffers;
+        vp8.trim(bytes);
+        lossless.trim(bytes);
+        for buf in [argb, alpha, frame, canvas] {
+            if buf.capacity() > bytes {
+                *buf = Vec::new();
+            }
+        }
+    }
+}
+
+/// photo-gallery: a decoder's kept buffers.
+#[derive(Default)]
+pub(crate) struct Buffers {
+    pub(crate) vp8: Vp8Scratch,
+    pub(crate) lossless: LosslessScratch,
+    /// A lossless image's RGBA when the output is RGB, or an alpha plane's.
+    pub(crate) argb: Vec<u8>,
+    /// The alpha plane.
+    pub(crate) alpha: Vec<u8>,
+    /// An animation's frame.
+    frame: Vec<u8>,
+    /// An animation's canvas.
+    canvas: Vec<u8>,
+}
+
+/// photo-gallery: `buf`, taken from where it is kept, as `vec![0; len]` would be.
+pub(crate) fn zeroed(buf: &mut Vec<u8>, len: usize) -> Vec<u8> {
+    let mut v = std::mem::take(buf);
+    v.clear();
+    v.resize(len, 0);
+    v
+}
+
 /// WebP image format decoder.
 pub struct WebPDecoder<R> {
     r: R,
@@ -328,6 +381,9 @@ pub struct WebPDecoder<R> {
     chunks: HashMap<WebPRiffChunk, Range<u64>>,
 
     webp_decode_options: WebPDecodeOptions,
+
+    /// photo-gallery: the buffers to decode in.
+    buffers: Buffers,
 }
 
 impl<R: BufRead + Seek> WebPDecoder<R> {
@@ -343,13 +399,35 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         r: R,
         webp_decode_options: WebPDecodeOptions,
     ) -> Result<Self, DecodingError> {
+        // photo-gallery: upstream's body, now in `new_with_options_and_scratch` with empty buffers.
+        Self::new_with_options_and_scratch(r, webp_decode_options, Scratch::default())
+            .map_err(|(err, _)| err)
+    }
+
+    /// photo-gallery: [`Self::new`] in the buffers of an earlier decoder ([`Self::into_scratch`]), which come
+    /// back with the error if the headers can't be read.
+    pub fn new_with_scratch(r: R, scratch: Scratch) -> Result<Self, (DecodingError, Scratch)> {
+        Self::new_with_options_and_scratch(r, WebPDecodeOptions::default(), scratch)
+    }
+
+    /// photo-gallery: [`Self::new_with_options`] in kept buffers, as [`Self::new_with_scratch`].
+    pub fn new_with_options_and_scratch(
+        r: R,
+        webp_decode_options: WebPDecodeOptions,
+        scratch: Scratch,
+    ) -> Result<Self, (DecodingError, Scratch)> {
+        let Scratch {
+            mut chunks,
+            buffers,
+        } = scratch;
+        chunks.clear();
         let mut decoder = Self {
             r,
             width: 0,
             height: 0,
             num_frames: 0,
             kind: ImageKind::Lossy,
-            chunks: HashMap::new(),
+            chunks,
             animation: Default::default(),
             memory_limit: usize::MAX,
             is_lossy: false,
@@ -357,9 +435,24 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             loop_count: LoopCount::Times(NonZeroU16::new(1).unwrap()),
             loop_duration: 0,
             webp_decode_options,
+            buffers,
         };
-        decoder.read_data()?;
-        Ok(decoder)
+        match decoder.read_data() {
+            Ok(()) => Ok(decoder),
+            Err(err) => Err((err, decoder.into_scratch())),
+        }
+    }
+
+    /// photo-gallery: the buffers, for [`Self::new_with_scratch`].
+    pub fn into_scratch(self) -> Scratch {
+        let mut buffers = self.buffers;
+        if let Some(canvas) = self.animation.canvas {
+            buffers.canvas = canvas;
+        }
+        Scratch {
+            chunks: self.chunks,
+            buffers,
+        }
     }
 
     fn read_data(&mut self) -> Result<(), DecodingError> {
@@ -676,19 +769,33 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             self.animation.next_frame_start =
                 self.chunks.get(&WebPRiffChunk::ANMF).unwrap().start - 8;
             let result = self.read_frame(buf);
+            // photo-gallery: the canvas kept.
+            if let Some(canvas) = self.animation.canvas.take() {
+                self.buffers.canvas = canvas;
+            }
             self.animation = saved;
             result?;
         } else if let Some(range) = self.chunks.get(&WebPRiffChunk::VP8L) {
-            let mut decoder = LosslessDecoder::new(range_reader(&mut self.r, range.clone())?);
+            // photo-gallery: in the kept buffers.
+            let mut decoder = LosslessDecoder::with_scratch(
+                range_reader(&mut self.r, range.clone())?,
+                std::mem::take(&mut self.buffers.lossless),
+            );
 
             if self.has_alpha {
-                decoder.decode_frame(self.width, self.height, false, buf)?;
+                let result = decoder.decode_frame(self.width, self.height, false, buf);
+                self.buffers.lossless = decoder.into_scratch();
+                result?;
             } else {
-                let mut data = vec![0; self.width as usize * self.height as usize * 4];
-                decoder.decode_frame(self.width, self.height, false, &mut data)?;
+                let len = self.width as usize * self.height as usize * 4;
+                let mut data = zeroed(&mut self.buffers.argb, len);
+                let result = decoder.decode_frame(self.width, self.height, false, &mut data);
+                self.buffers.lossless = decoder.into_scratch();
+                result?;
                 for (rgba_val, chunk) in data.chunks_exact(4).zip(buf.chunks_exact_mut(3)) {
                     chunk.copy_from_slice(&rgba_val[..3]);
                 }
+                self.buffers.argb = data;
             }
         } else {
             let range = self
@@ -696,7 +803,8 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                 .get(&WebPRiffChunk::VP8)
                 .ok_or(DecodingError::ChunkMissing)?;
             let reader = range_reader(&mut self.r, range.start..range.end)?;
-            let frame = Vp8Decoder::decode_frame(reader)?;
+            // photo-gallery: in the kept buffers; the frame's planes go back once read.
+            let frame = Vp8Decoder::decode_frame_with(reader, &mut self.buffers.vp8)?;
             if u32::from(frame.width) != self.width || u32::from(frame.height) != self.height {
                 return Err(DecodingError::InconsistentImageSizes);
             }
@@ -713,6 +821,7 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                     &mut range_reader(&mut self.r, range)?,
                     self.width as u16,
                     self.height as u16,
+                    &mut self.buffers,
                 )?;
 
                 for y in 0..frame.height {
@@ -732,9 +841,13 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                         buf[buffer_index] = predictor.wrapping_add(alpha_chunk.data[alpha_index]);
                     }
                 }
+                // photo-gallery: the alpha plane kept.
+                self.buffers.alpha = alpha_chunk.data;
             } else {
                 frame.fill_rgb(buf, self.webp_decode_options.lossy_upsampling);
             }
+            // photo-gallery: the frame's planes kept (on success; upstream's error paths drop them).
+            self.buffers.vp8.recycle(frame);
         }
 
         Ok(())
@@ -794,21 +907,35 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         let (frame, frame_has_alpha): (Vec<u8>, bool) = match chunk {
             WebPRiffChunk::VP8 => {
                 let reader = (&mut self.r).take(chunk_size);
-                let raw_frame = Vp8Decoder::decode_frame(reader)?;
+                // photo-gallery: in the kept buffers.
+                let raw_frame = Vp8Decoder::decode_frame_with(reader, &mut self.buffers.vp8)?;
                 if u32::from(raw_frame.width) != frame_width
                     || u32::from(raw_frame.height) != frame_height
                 {
                     return Err(DecodingError::InconsistentImageSizes);
                 }
-                let mut rgb_frame = vec![0; frame_width as usize * frame_height as usize * 3];
+                let len = frame_width as usize * frame_height as usize * 3;
+                let mut rgb_frame = zeroed(&mut self.buffers.frame, len);
                 raw_frame.fill_rgb(&mut rgb_frame, self.webp_decode_options.lossy_upsampling);
+                self.buffers.vp8.recycle(raw_frame);
                 (rgb_frame, false)
             }
             WebPRiffChunk::VP8L => {
                 let reader = (&mut self.r).take(chunk_size);
-                let mut lossless_decoder = LosslessDecoder::new(reader);
-                let mut rgba_frame = vec![0; frame_width as usize * frame_height as usize * 4];
-                lossless_decoder.decode_frame(frame_width, frame_height, false, &mut rgba_frame)?;
+                let mut lossless_decoder = LosslessDecoder::with_scratch(
+                    reader,
+                    std::mem::take(&mut self.buffers.lossless),
+                );
+                let len = frame_width as usize * frame_height as usize * 4;
+                let mut rgba_frame = zeroed(&mut self.buffers.frame, len);
+                let result = lossless_decoder.decode_frame(
+                    frame_width,
+                    frame_height,
+                    false,
+                    &mut rgba_frame,
+                );
+                self.buffers.lossless = lossless_decoder.into_scratch();
+                result?;
                 (rgba_frame, true)
             }
             WebPRiffChunk::ALPH => {
@@ -819,8 +946,12 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                 // read alpha
                 let next_chunk_start = self.r.stream_position()? + chunk_size_rounded;
                 let mut reader = (&mut self.r).take(chunk_size);
-                let alpha_chunk =
-                    read_alpha_chunk(&mut reader, frame_width as u16, frame_height as u16)?;
+                let alpha_chunk = read_alpha_chunk(
+                    &mut reader,
+                    frame_width as u16,
+                    frame_height as u16,
+                    &mut self.buffers,
+                )?;
 
                 // read opaque
                 self.r.seek(io::SeekFrom::Start(next_chunk_start))?;
@@ -829,9 +960,13 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                     return Err(DecodingError::ChunkHeaderInvalid(next_chunk.to_fourcc()));
                 }
 
-                let frame = Vp8Decoder::decode_frame((&mut self.r).take(next_chunk_size))?;
+                let frame = Vp8Decoder::decode_frame_with(
+                    (&mut self.r).take(next_chunk_size),
+                    &mut self.buffers.vp8,
+                )?;
 
-                let mut rgba_frame = vec![0; frame_width as usize * frame_height as usize * 4];
+                let len = frame_width as usize * frame_height as usize * 4;
+                let mut rgba_frame = zeroed(&mut self.buffers.frame, len);
                 frame.fill_rgba(&mut rgba_frame, self.webp_decode_options.lossy_upsampling);
 
                 for y in 0..frame.height {
@@ -852,6 +987,8 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                             predictor.wrapping_add(alpha_chunk.data[alpha_index]);
                     }
                 }
+                self.buffers.vp8.recycle(frame);
+                self.buffers.alpha = alpha_chunk.data;
 
                 (rgba_frame, true)
             }
@@ -869,7 +1006,11 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
         // fill starting canvas with clear color
         if self.animation.canvas.is_none() {
             self.animation.canvas = {
-                let mut canvas = vec![0; (self.width * self.height * 4) as usize];
+                // photo-gallery: in the kept buffer.
+                let mut canvas = zeroed(
+                    &mut self.buffers.canvas,
+                    (self.width * self.height * 4) as usize,
+                );
                 if let Some(color) = info.background_color.as_ref() {
                     canvas
                         .chunks_exact_mut(4)
@@ -895,6 +1036,8 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
             self.animation.previous_frame_x_offset,
             self.animation.previous_frame_y_offset,
         );
+        // photo-gallery: the frame kept.
+        self.buffers.frame = frame;
 
         self.animation.previous_frame_width = frame_width;
         self.animation.previous_frame_height = frame_height;
@@ -1031,5 +1174,269 @@ mod tests {
         // All pixels are the same value
         let first_pixel = &data[..RGB_BPP];
         assert!(data.chunks_exact(3).all(|ch| ch.iter().eq(first_pixel)));
+    }
+}
+
+/// photo-gallery: a decoder in kept buffers ([`Scratch`]) decodes as a new one, whatever it decoded before.
+#[cfg(test)]
+mod photo_gallery {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    /// What a decoder gives for a file: its headers, the image, and (animations) each frame, then the error after
+    /// the last; or the panic.
+    #[derive(Debug, PartialEq)]
+    enum Decoded {
+        Headers(String),
+        Read {
+            dimensions: (u32, u32),
+            alpha: bool,
+            frames: u32,
+            image: Result<Vec<u8>, String>,
+            animation: Vec<Result<(u32, Vec<u8>), String>>,
+        },
+        TooLarge,
+        Panicked,
+    }
+
+    fn decode(bytes: &[u8], scratch: Scratch, background: bool) -> (Decoded, Scratch) {
+        let mut decoder = match WebPDecoder::new_with_scratch(Cursor::new(bytes), scratch) {
+            Ok(decoder) => decoder,
+            Err((err, scratch)) => return (Decoded::Headers(format!("{err:?}")), scratch),
+        };
+        let Some(len) = decoder.output_buffer_size().filter(|&len| len <= 1 << 24) else {
+            return (Decoded::TooLarge, decoder.into_scratch());
+        };
+        let mut image = vec![0; len];
+        let image = match decoder.read_image(&mut image) {
+            Ok(()) => Ok(image),
+            Err(err) => Err(format!("{err:?}")),
+        };
+        let mut animation = Vec::new();
+        if decoder.is_animated() {
+            if background {
+                decoder.set_background_color([10, 20, 30, 40]).unwrap();
+            }
+            for _ in 0..=decoder.num_frames() {
+                let mut frame = vec![0; len];
+                match decoder.read_frame(&mut frame) {
+                    Ok(duration) => animation.push(Ok((duration, frame))),
+                    Err(err) => {
+                        animation.push(Err(format!("{err:?}")));
+                        break;
+                    }
+                }
+            }
+        }
+        let decoded = Decoded::Read {
+            dimensions: decoder.dimensions(),
+            alpha: decoder.has_alpha(),
+            frames: decoder.num_frames(),
+            image,
+            animation,
+        };
+        (decoded, decoder.into_scratch())
+    }
+
+    /// `decode`, its panics caught: the scratch, gone with the decoder, is then a new one.
+    fn decode_caught(bytes: &[u8], scratch: Scratch, background: bool) -> (Decoded, Scratch) {
+        catch_unwind(AssertUnwindSafe(|| decode(bytes, scratch, background)))
+            .unwrap_or_else(|_| (Decoded::Panicked, Scratch::default()))
+    }
+
+    fn chunk(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut chunk = tag.to_vec();
+        chunk.extend((body.len() as u32).to_le_bytes());
+        chunk.extend(body);
+        if body.len() % 2 == 1 {
+            chunk.push(0);
+        }
+        chunk
+    }
+
+    fn riff(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let body: Vec<u8> = chunks.concat();
+        let mut file = b"RIFF".to_vec();
+        file.extend((body.len() as u32 + 4).to_le_bytes());
+        file.extend(b"WEBP");
+        file.extend(body);
+        file
+    }
+
+    /// A file's chunks, whole (header and padding included).
+    fn chunks_of(file: &[u8]) -> Vec<Vec<u8>> {
+        let mut chunks = Vec::new();
+        let mut at = 12;
+        while at + 8 <= file.len() {
+            let size = u32::from_le_bytes(file[at + 4..at + 8].try_into().unwrap()) as usize;
+            let end = (at + 8 + size + size % 2).min(file.len());
+            chunks.push(file[at..end].to_vec());
+            at = end;
+        }
+        chunks
+    }
+
+    fn u24(value: u32) -> [u8; 3] {
+        let [a, b, c, _] = value.to_le_bytes();
+        [a, b, c]
+    }
+
+    fn vp8x(flags: u8, (width, height): (u32, u32)) -> Vec<u8> {
+        let mut body = vec![flags, 0, 0, 0];
+        body.extend(u24(width - 1));
+        body.extend(u24(height - 1));
+        chunk(b"VP8X", &body)
+    }
+
+    /// An animation frame of a still's image chunks (ALPH and VP8, or VP8L), at `(x, y)`.
+    fn anmf(still: &[u8], (x, y): (u32, u32), flags: u8) -> Vec<u8> {
+        let (width, height) = WebPDecoder::new(Cursor::new(still)).unwrap().dimensions();
+        let mut body = Vec::new();
+        for value in [x / 2, y / 2, width - 1, height - 1, 70] {
+            body.extend(u24(value));
+        }
+        body.push(flags);
+        for chunk in chunks_of(still) {
+            if [b"ALPH", b"VP8 ", b"VP8L"]
+                .iter()
+                .any(|tag| chunk.starts_with(*tag))
+            {
+                body.extend(chunk);
+            }
+        }
+        chunk(b"ANMF", &body)
+    }
+
+    /// The files: ImageMagick's (tests/photo-gallery), animations of their stills at offsets and of every kind
+    /// (VP8, VP8L, ALPH with VP8), the alpha plane's every filter and header, and damaged copies of each.
+    fn files() -> Vec<(String, Vec<u8>, bool)> {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/photo-gallery");
+        let mut made: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "webp"))
+            .map(|path| {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, std::fs::read(&path).unwrap())
+            })
+            .collect();
+        made.sort();
+        assert_eq!(made.len(), 16);
+        let still = |name: &str| made.iter().find(|(n, _)| n == name).unwrap().1.clone();
+
+        let mut files: Vec<(String, Vec<u8>, bool)> = Vec::new();
+        for (name, bytes) in &made {
+            files.push((name.clone(), bytes.clone(), false));
+        }
+        for (name, bytes) in made.iter().filter(|(n, _)| n.starts_with("anim")) {
+            files.push((format!("{name} with a background"), bytes.clone(), true));
+        }
+
+        // Animations on a 216×160 canvas: no blend is flag 2, dispose to background flag 1.
+        let frames = [
+            anmf(&still("lossless_colors200.webp"), (4, 2), 2),
+            anmf(&still("lossy_small.webp"), (20, 10), 1),
+            anmf(&still("lossy_alpha_filtering1.webp"), (100, 60), 0),
+            anmf(&still("lossless_alpha.webp"), (130, 110), 0),
+            anmf(&still("lossy_alpha_raw.webp"), (0, 0), 3),
+            anmf(&still("lossy_large_strong.webp"), (12, 8), 0),
+            anmf(&still("lossless_colors2.webp"), (2, 4), 1),
+        ];
+        let anim = chunk(b"ANIM", &[200, 100, 50, 255, 2, 0]);
+        for (name, flags) in [("animation", 0x12), ("animation without alpha", 0x02)] {
+            let mut chunks = vec![vp8x(flags, (216, 160)), anim.clone()];
+            chunks.extend(frames.iter().cloned());
+            let file = riff(&chunks);
+            files.push((name.to_owned(), file.clone(), false));
+            files.push((format!("{name} with a background"), file, true));
+        }
+        let outside = [
+            vp8x(0x12, (216, 160)),
+            anim.clone(),
+            frames[0].clone(),
+            anmf(&still("lossy_large_simple.webp"), (20, 20), 0),
+        ];
+        files.push((
+            "a frame outside the canvas".to_owned(),
+            riff(&outside),
+            false,
+        ));
+
+        // The alpha plane, stored raw, with each filter, preprocessed or not, and with invalid headers.
+        let raw = chunks_of(&still("lossy_alpha_raw.webp"));
+        assert!(raw[1].starts_with(b"ALPH") && raw[1][8] == 0);
+        for header in [0x04, 0x08, 0x0c, 0x18, 0x1c, 0x20, 0x02, 0x03, 0x09] {
+            let mut alph = raw[1].clone();
+            alph[8] = header;
+            let file = riff(&[raw[0].clone(), alph, raw[2].clone()]);
+            files.push((format!("alpha header {header:#04x}"), file, false));
+        }
+        let size = u32::from_le_bytes(raw[1][4..8].try_into().unwrap()) as usize;
+        let short = chunk(b"ALPH", &raw[1][8..8 + size / 2]);
+        let file = riff(&[raw[0].clone(), short, raw[2].clone()]);
+        files.push(("a short alpha plane".to_owned(), file, false));
+
+        // Damaged copies: cut short, and with bytes changed past the headers.
+        let mut damaged = Vec::new();
+        for (name, bytes, background) in &files {
+            let len = bytes.len();
+            for cut in [len / 3, len / 2, len - len / 5, len - 3] {
+                damaged.push((
+                    format!("{name} cut at {cut}"),
+                    bytes[..cut].to_vec(),
+                    *background,
+                ));
+            }
+            let changes = [len / 3, len / 2 + 1, len - len / 4, len - 9];
+            for (at, xor) in changes.into_iter().zip([0x5a, 0x01, 0xff, 0x80]) {
+                let mut bytes = bytes.clone();
+                bytes[at] ^= xor;
+                damaged.push((format!("{name} changed at {at}"), bytes, *background));
+            }
+        }
+        files.extend(damaged);
+        files
+    }
+
+    #[test]
+    fn kept_buffers_decode_as_new_ones() {
+        let files = files();
+        let expected: Vec<Decoded> = files
+            .iter()
+            .map(|(_, bytes, background)| decode_caught(bytes, Scratch::default(), *background).0)
+            .collect();
+
+        // The files decode, fail and panic as expected: these are no vacuous comparisons.
+        let count = |f: &dyn Fn(&Decoded) -> bool| expected.iter().filter(|d| f(d)).count();
+        let read = count(&|d| matches!(d, Decoded::Read { image: Ok(_), .. }));
+        let headers = count(&|d| matches!(d, Decoded::Headers(_)));
+        let failed = count(&|d| matches!(d, Decoded::Read { image: Err(_), .. }));
+        let whole = |d: &Decoded| match d {
+            Decoded::Read {
+                animation, frames, ..
+            } => *frames == 7 && animation.iter().filter(|f| f.is_ok()).count() == 7,
+            _ => false,
+        };
+        // photo-gallery: the counts this test printed on every run are no longer printed; the asserts are the test.
+        assert!(read > 100 && failed > 20 && headers > 20);
+        for (i, (name, ..)) in files.iter().enumerate() {
+            if name.starts_with("animation") && !name.contains(" at ") {
+                assert!(whole(&expected[i]), "{name}");
+            }
+        }
+
+        let order: Vec<usize> = (0..files.len()).chain((0..files.len()).rev()).collect();
+        for trim in [None, Some(0), Some(4096)] {
+            let mut scratch = Scratch::default();
+            for &i in &order {
+                let (name, bytes, background) = &files[i];
+                let (decoded, kept) = decode_caught(bytes, scratch, *background);
+                assert!(decoded == expected[i], "{name}, trimmed at {trim:?}");
+                scratch = kept;
+                if let Some(bytes) = trim {
+                    scratch.trim(bytes);
+                }
+            }
+        }
     }
 }

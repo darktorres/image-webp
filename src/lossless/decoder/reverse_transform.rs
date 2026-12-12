@@ -397,26 +397,29 @@ pub(crate) fn apply_subtract_green_transform(image_data: &mut [u8]) {
     }
 }
 
+// photo-gallery: `row`, a buffer kept by the caller, for a row of packed indices.
 pub(crate) fn apply_color_indexing_transform(
     image_data: &mut [u8],
     width: u16,
     height: u16,
     table_size: u16,
     table_data: &[u8],
+    row: &mut Vec<u8>,
 ) {
     assert!(table_size > 0);
     if table_size > 16 {
-        // convert the table of colors into a Vec of color values that can be directly indexed
-        let mut table: Vec<[u8; 4]> = table_data
-            .chunks_exact(4)
-            // convince the compiler that each chunk is 4 bytes long, important for optimizations in the loop below
-            .map(|c| TryInto::<[u8; 4]>::try_into(c).unwrap())
-            .collect();
+        // convert the table of colors into color values that can be directly indexed
+        // photo-gallery: on the stack (upstream: collected into a `Vec`, then resized to 256). At most 256 entries
+        // (`table_size` is at most 256), so nothing is cut.
         // pad the table to 256 values if it's smaller than that so we could index into it by u8 without bounds checks
         // also required for correctness: WebP spec requires out-of-bounds indices to be treated as [0,0,0,0]
-        table.resize(256, [0; 4]);
+        let mut table = [[0u8; 4]; 256];
+        for (entry, c) in table.iter_mut().zip(table_data.chunks_exact(4)) {
+            // convince the compiler that each chunk is 4 bytes long, important for optimizations in the loop below
+            *entry = TryInto::<[u8; 4]>::try_into(c).unwrap();
+        }
         // convince the compiler that the length of the table is 256 to avoid bounds checks in the loop below
-        let table: &[[u8; 4]; 256] = table.as_slice().try_into().unwrap();
+        let table: &[[u8; 4]; 256] = &table;
 
         for pixel in image_data.chunks_exact_mut(4) {
             // Index is in G channel.
@@ -436,14 +439,14 @@ pub(crate) fn apply_color_indexing_transform(
             // EXP_ENTRY_SIZE is 4 bytes/pixel * (1 << W_BITS_VAL) pixels/entry
             const EXP_ENTRY_SIZE_VAL: usize = 4 * (1 << W_BITS_VAL); // 4 * 8 = 32
             apply_color_indexing_transform_small_table::<W_BITS_VAL, EXP_ENTRY_SIZE_VAL>(
-                image_data, width, height, table_size, table_data,
+                image_data, width, height, table_size, table_data, row,
             );
         } else if table_size <= 4 {
             // Max 4 colors, 2 bits per pixel index -> W_BITS = 2
             const W_BITS_VAL: u8 = 2;
             const EXP_ENTRY_SIZE_VAL: usize = 4 * (1 << W_BITS_VAL); // 4 * 4 = 16
             apply_color_indexing_transform_small_table::<W_BITS_VAL, EXP_ENTRY_SIZE_VAL>(
-                image_data, width, height, table_size, table_data,
+                image_data, width, height, table_size, table_data, row,
             );
         } else {
             // Max 16 colors (5 to 16), 4 bits per pixel index -> W_BITS = 1
@@ -451,7 +454,7 @@ pub(crate) fn apply_color_indexing_transform(
             const W_BITS_VAL: u8 = 1;
             const EXP_ENTRY_SIZE_VAL: usize = 4 * (1 << W_BITS_VAL); // 4 * 2 = 8
             apply_color_indexing_transform_small_table::<W_BITS_VAL, EXP_ENTRY_SIZE_VAL>(
-                image_data, width, height, table_size, table_data,
+                image_data, width, height, table_size, table_data, row,
             );
         }
     }
@@ -464,6 +467,7 @@ fn apply_color_indexing_transform_small_table<const W_BITS: u8, const EXP_ENTRY_
     height: u16,
     table_size: u8, // Max 16
     table_data: &[u8],
+    row: &mut Vec<u8>,
 ) {
     // As of Rust 1.87 we cannot use `const` here. The compiler can still optimize them heavily
     // because W_BITS is a const generic for each instantiation of this function.
@@ -484,8 +488,9 @@ fn apply_color_indexing_transform_small_table<const W_BITS: u8, const EXP_ENTRY_
     // Precompute the full lookup table.
     // Each of the 256 possible packed byte values maps to an array of RGBA pixels.
     // The array type uses the const generic EXP_ENTRY_SIZE.
-    let expanded_lookup_table_storage: Vec<[u8; EXP_ENTRY_SIZE]> = (0..256u16)
-        .map(|packed_byte_value_u16| {
+    // photo-gallery: on the stack (upstream: collected into a `Vec`).
+    let expanded_lookup_table_storage: [[u8; EXP_ENTRY_SIZE]; 256] =
+        core::array::from_fn(|packed_byte_value_u16| {
             let mut entry_pixels_array = [0u8; EXP_ENTRY_SIZE]; // Uses const generic
             let packed_byte_value = packed_byte_value_u16 as u8;
 
@@ -508,11 +513,9 @@ fn apply_color_indexing_transform_small_table<const W_BITS: u8, const EXP_ENTRY_
                     .copy_from_slice(&color_source_array);
             }
             entry_pixels_array
-        })
-        .collect();
+        });
 
-    let expanded_lookup_table_array: &[[u8; EXP_ENTRY_SIZE]; 256] =
-        expanded_lookup_table_storage.as_slice().try_into().unwrap();
+    let expanded_lookup_table_array: &[[u8; EXP_ENTRY_SIZE]; 256] = &expanded_lookup_table_storage;
 
     let packed_image_width_in_blocks = width.div_ceil(pixels_per_packed_byte_u8.into()) as usize;
 
@@ -526,7 +529,10 @@ fn apply_color_indexing_transform_small_table<const W_BITS: u8, const EXP_ENTRY_
     let input_stride_bytes_packed = packed_image_width_in_blocks * 4;
     let output_stride_bytes_expanded = width as usize * 4;
 
-    let mut packed_indices_for_row: Vec<u8> = vec![0; packed_image_width_in_blocks];
+    // photo-gallery: in the caller's buffer (upstream: a new `Vec`).
+    row.clear();
+    row.resize(packed_image_width_in_blocks, 0);
+    let packed_indices_for_row = row;
 
     for y_rev_idx in 0..height as usize {
         let y = height as usize - 1 - y_rev_idx;

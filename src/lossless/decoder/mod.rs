@@ -10,7 +10,7 @@ use std::mem;
 
 use super::{CODE_LENGTH_CODES, CODE_LENGTH_CODE_ORDER, DISTANCE_MAP};
 use crate::decoder::DecodingError;
-use huffman::HuffmanTree;
+use huffman::{HuffmanPools, HuffmanTree};
 use reverse_transform::{
     apply_color_indexing_transform, apply_color_transform, apply_predictor_transform,
     apply_subtract_green_transform, TransformType,
@@ -37,6 +37,44 @@ pub(crate) fn subsample_size(size: u16, bits: u8) -> u16 {
 
 const NUM_TRANSFORM_TYPES: usize = 4;
 
+/// photo-gallery: what a lossless decoder allocates for an image (Huffman trees and their groups, code lengths,
+/// entropy images, transform data, colour caches), kept from one image (or image stream) to the next: decoders
+/// take vectors from it and give them back. Each is emptied or refilled as a new one would be before use.
+#[derive(Debug, Default)]
+pub(crate) struct LosslessScratch {
+    huffman: HuffmanPools,
+    groups: Vec<Vec<HuffmanCodeGroup>>,
+    lengths: Vec<Vec<u16>>,
+    bytes: Vec<Vec<u8>>,
+    caches: Vec<Vec<[u8; 4]>>,
+    transform_order: Vec<u8>,
+    /// A row of packed colour indices (`apply_color_indexing_transform`).
+    row: Vec<u8>,
+}
+
+impl LosslessScratch {
+    /// Free the vectors that hold more than `bytes`.
+    pub(crate) fn trim(&mut self, bytes: usize) {
+        self.huffman.trim(bytes);
+        self.groups
+            .retain(|v| v.capacity() * mem::size_of::<HuffmanCodeGroup>() <= bytes);
+        self.lengths.retain(|v| v.capacity() * 2 <= bytes);
+        self.bytes.retain(|v| v.capacity() <= bytes);
+        self.caches.retain(|v| v.capacity() * 4 <= bytes);
+        if self.row.capacity() > bytes {
+            self.row = Vec::new();
+        }
+    }
+}
+
+/// photo-gallery: a vector from `pool`, as `vec![value; len]` would be.
+fn pooled<T: Clone>(pool: &mut Vec<Vec<T>>, len: usize, value: T) -> Vec<T> {
+    let mut v = pool.pop().unwrap_or_default();
+    v.clear();
+    v.resize(len, value);
+    v
+}
+
 //Decodes lossless WebP images
 #[derive(Debug)]
 pub(crate) struct LosslessDecoder<R> {
@@ -45,17 +83,68 @@ pub(crate) struct LosslessDecoder<R> {
     transform_order: Vec<u8>,
     width: u16,
     height: u16,
+    /// photo-gallery: the vectors to decode in.
+    scratch: LosslessScratch,
 }
 
 impl<R: BufRead> LosslessDecoder<R> {
-    /// Create a new decoder
-    pub(crate) const fn new(r: R) -> Self {
+    /// photo-gallery: a decoder in the vectors of an earlier one ([`Self::into_scratch`]), or new ones. Upstream's
+    /// `new(r)` went with its last caller.
+    pub(crate) fn with_scratch(r: R, mut scratch: LosslessScratch) -> Self {
+        let mut transform_order = mem::take(&mut scratch.transform_order);
+        transform_order.clear();
         Self {
             bit_reader: BitReader::new(r),
             transforms: [None, None, None, None],
-            transform_order: Vec::new(),
+            transform_order,
             width: 0,
             height: 0,
+            scratch,
+        }
+    }
+
+    /// photo-gallery: the vectors, the transforms' data included, for [`Self::with_scratch`].
+    pub(crate) fn into_scratch(self) -> LosslessScratch {
+        let mut scratch = self.scratch;
+        for transform in self.transforms.into_iter().flatten() {
+            match transform {
+                TransformType::PredictorTransform {
+                    predictor_data: data,
+                    ..
+                }
+                | TransformType::ColorTransform {
+                    transform_data: data,
+                    ..
+                }
+                | TransformType::ColorIndexingTransform {
+                    table_data: data, ..
+                } => {
+                    scratch.bytes.push(data);
+                }
+                TransformType::SubtractGreen => {}
+            }
+        }
+        scratch.transform_order = self.transform_order;
+        scratch
+    }
+
+    /// photo-gallery: give an image stream's Huffman codes back to the scratch.
+    fn recycle(&mut self, info: HuffmanInfo) {
+        let HuffmanInfo {
+            color_cache,
+            image,
+            mut huffman_code_groups,
+            ..
+        } = info;
+        for group in huffman_code_groups.drain(..) {
+            for tree in group {
+                tree.recycle(&mut self.scratch.huffman);
+            }
+        }
+        self.scratch.groups.push(huffman_code_groups);
+        self.scratch.lengths.push(image);
+        if let Some(cache) = color_cache {
+            self.scratch.caches.push(cache.color_cache);
         }
     }
 
@@ -143,6 +232,7 @@ impl<R: BufRead> LosslessDecoder<R> {
                         self.height,
                         *table_size,
                         table_data,
+                        &mut self.scratch.row,
                     );
                 }
             }
@@ -166,11 +256,13 @@ impl<R: BufRead> LosslessDecoder<R> {
         let color_cache_bits = self.read_color_cache()?;
         let color_cache = color_cache_bits.map(|bits| ColorCache {
             color_cache_bits: bits,
-            color_cache: vec![[0; 4]; 1 << bits],
+            color_cache: pooled(&mut self.scratch.caches, 1 << bits, [0; 4]),
         });
 
-        let huffman_info = self.read_huffman_codes(is_argb_img, xsize, ysize, color_cache)?;
-        self.decode_image_data(xsize, ysize, huffman_info, data)
+        let mut huffman_info = self.read_huffman_codes(is_argb_img, xsize, ysize, color_cache)?;
+        let result = self.decode_image_data(xsize, ysize, &mut huffman_info, data);
+        self.recycle(huffman_info);
+        result
     }
 
     /// Reads transforms and their data from the bitstream
@@ -196,8 +288,11 @@ impl<R: BufRead> LosslessDecoder<R> {
                     let block_xsize = subsample_size(xsize, size_bits);
                     let block_ysize = subsample_size(self.height, size_bits);
 
-                    let mut predictor_data =
-                        vec![0; usize::from(block_xsize) * usize::from(block_ysize) * 4];
+                    let mut predictor_data = pooled(
+                        &mut self.scratch.bytes,
+                        usize::from(block_xsize) * usize::from(block_ysize) * 4,
+                        0,
+                    );
                     self.decode_image_stream(block_xsize, block_ysize, false, &mut predictor_data)?;
 
                     TransformType::PredictorTransform {
@@ -213,8 +308,11 @@ impl<R: BufRead> LosslessDecoder<R> {
                     let block_xsize = subsample_size(xsize, size_bits);
                     let block_ysize = subsample_size(self.height, size_bits);
 
-                    let mut transform_data =
-                        vec![0; usize::from(block_xsize) * usize::from(block_ysize) * 4];
+                    let mut transform_data = pooled(
+                        &mut self.scratch.bytes,
+                        usize::from(block_xsize) * usize::from(block_ysize) * 4,
+                        0,
+                    );
                     self.decode_image_stream(block_xsize, block_ysize, false, &mut transform_data)?;
 
                     TransformType::ColorTransform {
@@ -230,7 +328,11 @@ impl<R: BufRead> LosslessDecoder<R> {
                 3 => {
                     let color_table_size = self.bit_reader.read_bits::<u16>(8)? + 1;
 
-                    let mut color_map = vec![0; usize::from(color_table_size) * 4];
+                    let mut color_map = pooled(
+                        &mut self.scratch.bytes,
+                        usize::from(color_table_size) * 4,
+                        0,
+                    );
                     self.decode_image_stream(color_table_size, 1, false, &mut color_map)?;
 
                     let bits = if color_table_size <= 2 {
@@ -281,7 +383,8 @@ impl<R: BufRead> LosslessDecoder<R> {
         let mut huffman_bits = 0;
         let mut huffman_xsize = 1;
         let mut huffman_ysize = 1;
-        let mut entropy_image = Vec::new();
+        // photo-gallery: in the kept vectors (upstream: new ones).
+        let mut entropy_image = pooled(&mut self.scratch.lengths, 0, 0);
 
         if read_meta && self.bit_reader.read_bits::<u8>(1)? == 1 {
             //meta huffman codes
@@ -289,22 +392,26 @@ impl<R: BufRead> LosslessDecoder<R> {
             huffman_xsize = subsample_size(xsize, huffman_bits);
             huffman_ysize = subsample_size(ysize, huffman_bits);
 
-            let mut data = vec![0; usize::from(huffman_xsize) * usize::from(huffman_ysize) * 4];
+            let mut data = pooled(
+                &mut self.scratch.bytes,
+                usize::from(huffman_xsize) * usize::from(huffman_ysize) * 4,
+                0,
+            );
             self.decode_image_stream(huffman_xsize, huffman_ysize, false, &mut data)?;
 
-            entropy_image = data
-                .chunks_exact(4)
-                .map(|pixel| {
-                    let meta_huff_code = (u16::from(pixel[0]) << 8) | u16::from(pixel[1]);
-                    if u32::from(meta_huff_code) >= num_huff_groups {
-                        num_huff_groups = u32::from(meta_huff_code) + 1;
-                    }
-                    meta_huff_code
-                })
-                .collect::<Vec<u16>>();
+            entropy_image.extend(data.chunks_exact(4).map(|pixel| {
+                let meta_huff_code = (u16::from(pixel[0]) << 8) | u16::from(pixel[1]);
+                if u32::from(meta_huff_code) >= num_huff_groups {
+                    num_huff_groups = u32::from(meta_huff_code) + 1;
+                }
+                meta_huff_code
+            }));
+            self.scratch.bytes.push(data);
         }
 
-        let mut hufftree_groups = Vec::new();
+        // photo-gallery: in the kept vector (upstream: a new one).
+        let mut hufftree_groups = self.scratch.groups.pop().unwrap_or_default();
+        hufftree_groups.clear();
 
         for _i in 0..num_huff_groups {
             let mut group: HuffmanCodeGroup = Default::default();
@@ -362,7 +469,11 @@ impl<R: BufRead> LosslessDecoder<R> {
                 if one_symbol >= alphabet_size {
                     return Err(DecodingError::BitStreamError);
                 }
-                Ok(HuffmanTree::build_two_node(zero_symbol, one_symbol))
+                Ok(HuffmanTree::build_two_node(
+                    zero_symbol,
+                    one_symbol,
+                    &mut self.scratch.huffman,
+                ))
             }
         } else {
             let mut code_length_code_lengths = vec![0; CODE_LENGTH_CODES];
@@ -374,19 +485,22 @@ impl<R: BufRead> LosslessDecoder<R> {
             }
 
             let new_code_lengths =
-                self.read_huffman_code_lengths(code_length_code_lengths, alphabet_size)?;
+                self.read_huffman_code_lengths(&code_length_code_lengths, alphabet_size)?;
 
-            HuffmanTree::build_implicit(new_code_lengths)
+            // photo-gallery: the code lengths go back to the kept vectors once the tree is built.
+            let tree = HuffmanTree::build_implicit(&new_code_lengths, &mut self.scratch.huffman);
+            self.scratch.lengths.push(new_code_lengths);
+            tree
         }
     }
 
     /// Reads huffman code lengths
     fn read_huffman_code_lengths(
         &mut self,
-        code_length_code_lengths: Vec<u16>,
+        code_length_code_lengths: &[u16],
         num_symbols: u16,
     ) -> Result<Vec<u16>, DecodingError> {
-        let table = HuffmanTree::build_implicit(code_length_code_lengths)?;
+        let table = HuffmanTree::build_implicit(code_length_code_lengths, &mut self.scratch.huffman)?;
 
         let mut max_symbol = if self.bit_reader.read_bits::<u8>(1)? == 1 {
             let length_nbits = 2 + 2 * self.bit_reader.read_bits::<u8>(3)?;
@@ -399,7 +513,8 @@ impl<R: BufRead> LosslessDecoder<R> {
             num_symbols
         };
 
-        let mut code_lengths = vec![0; usize::from(num_symbols)];
+        // photo-gallery: in the kept vectors (upstream: a new one).
+        let mut code_lengths = pooled(&mut self.scratch.lengths, usize::from(num_symbols), 0);
         let mut prev_code_len = 8; //default code length
 
         let mut symbol = 0;
@@ -448,6 +563,7 @@ impl<R: BufRead> LosslessDecoder<R> {
             }
         }
 
+        table.recycle(&mut self.scratch.huffman);
         Ok(code_lengths)
     }
 
@@ -456,7 +572,8 @@ impl<R: BufRead> LosslessDecoder<R> {
         &mut self,
         width: u16,
         height: u16,
-        mut huffman_info: HuffmanInfo,
+        // photo-gallery: borrowed, so that the caller can give it back to the scratch.
+        huffman_info: &mut HuffmanInfo,
         data: &mut [u8],
     ) -> Result<(), DecodingError> {
         let num_values = usize::from(width) * usize::from(height);

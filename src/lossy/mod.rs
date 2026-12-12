@@ -246,6 +246,48 @@ impl Frame {
     }
 }
 
+/// photo-gallery: what a VP8 decoder allocates for a frame (its planes, the macroblocks, the borders, the
+/// partitions' buffers, the token probabilities), kept from one frame to the next so that decoding image after
+/// image allocates only when one is larger than any before it. A decoder decodes in them exactly as in new ones.
+#[derive(Default)]
+pub(crate) struct Vp8Scratch {
+    planes: [Vec<u8>; 3],
+    macroblocks: Vec<MacroBlock>,
+    top: Vec<PreviousMacroBlock>,
+    /// The top and left borders: luma, then the two chromas.
+    borders: [Vec<u8>; 6],
+    /// The first partition's buffer, then the others'.
+    partitions: [Vec<[u8; 4]>; 9],
+    token_probs: Option<Box<TokenProbTreeNodes>>,
+}
+
+impl Vp8Scratch {
+    /// Keep a decoded frame's planes, once its pixels have been read.
+    pub(crate) fn recycle(&mut self, frame: Frame) {
+        self.planes = [frame.ybuf, frame.ubuf, frame.vbuf];
+    }
+
+    /// Free the buffers that hold more than `bytes`.
+    pub(crate) fn trim(&mut self, bytes: usize) {
+        fn over<T>(v: &mut Vec<T>, bytes: usize) {
+            if v.capacity() * std::mem::size_of::<T>() > bytes {
+                *v = Vec::new();
+            }
+        }
+        self.planes.iter_mut().for_each(|v| over(v, bytes));
+        self.borders.iter_mut().for_each(|v| over(v, bytes));
+        self.partitions.iter_mut().for_each(|v| over(v, bytes));
+        over(&mut self.macroblocks, bytes);
+        over(&mut self.top, bytes);
+    }
+}
+
+/// photo-gallery: `buf` as `vec![value; len]` would be, in its own allocation.
+fn refill<T: Clone>(buf: &mut Vec<T>, len: usize, value: T) {
+    buf.clear();
+    buf.resize(len, value);
+}
+
 /// VP8 Decoder
 ///
 /// Only decodes keyframes
@@ -295,17 +337,47 @@ pub struct Vp8Decoder<R> {
 impl<R: Read> Vp8Decoder<R> {
     /// Create a new decoder.
     /// The reader must present a raw vp8 bitstream to the decoder
-    fn new(r: R) -> Self {
-        let f = Frame::default();
+    ///
+    /// photo-gallery: in the buffers of an earlier decoder ([`Self::into_scratch`]; upstream's `new`, which went
+    /// with its last caller, made new ones). They are emptied here, as new ones are, and refilled where upstream
+    /// allocates.
+    fn with_scratch(r: R, mut scratch: Vp8Scratch) -> Self {
         let s = Segment::default();
+        scratch.planes.iter_mut().for_each(Vec::clear);
+        scratch.borders.iter_mut().for_each(Vec::clear);
+        scratch.macroblocks.clear();
+        scratch.top.clear();
+        let Vp8Scratch {
+            planes: [ybuf, ubuf, vbuf],
+            macroblocks,
+            top,
+            borders:
+                [top_border_y, left_border_y, top_border_u, left_border_u, top_border_v, left_border_v],
+            partitions,
+            token_probs,
+        } = scratch;
+        let f = Frame {
+            ybuf,
+            ubuf,
+            vbuf,
+            ..Frame::default()
+        };
+        let [p0, p1, p2, p3, p4, p5, p6, p7, p8] = partitions.map(ArithmeticDecoder::with_buffer);
+        let token_probs = match token_probs {
+            Some(mut probs) => {
+                *probs = COEFF_PROB_NODES;
+                probs
+            }
+            None => Box::new(COEFF_PROB_NODES),
+        };
 
         Self {
             r,
-            b: ArithmeticDecoder::new(),
+            b: p0,
 
             mbwidth: 0,
             mbheight: 0,
-            macroblocks: Vec::new(),
+            macroblocks,
 
             frame: f,
             segments_enabled: false,
@@ -316,36 +388,51 @@ impl<R: Read> Vp8Decoder<R> {
             ref_delta: [0; 4],
             mode_delta: [0; 4],
 
-            partitions: [
-                ArithmeticDecoder::new(),
-                ArithmeticDecoder::new(),
-                ArithmeticDecoder::new(),
-                ArithmeticDecoder::new(),
-                ArithmeticDecoder::new(),
-                ArithmeticDecoder::new(),
-                ArithmeticDecoder::new(),
-                ArithmeticDecoder::new(),
-            ],
+            partitions: [p1, p2, p3, p4, p5, p6, p7, p8],
 
             num_partitions: 1,
 
             segment_tree_nodes: SEGMENT_TREE_NODE_DEFAULTS,
-            token_probs: Box::new(COEFF_PROB_NODES),
+            token_probs,
 
             // Section 9.11
             prob_skip_false: None,
 
-            top: Vec::new(),
+            top,
             left: PreviousMacroBlock::default(),
 
-            top_border_y: Vec::new(),
-            left_border_y: Vec::new(),
+            top_border_y,
+            left_border_y,
 
-            top_border_u: Vec::new(),
-            left_border_u: Vec::new(),
+            top_border_u,
+            left_border_u,
 
-            top_border_v: Vec::new(),
-            left_border_v: Vec::new(),
+            top_border_v,
+            left_border_v,
+        }
+    }
+
+    /// photo-gallery: the buffers, for [`Self::with_scratch`] (the frame's planes stay with the frame).
+    fn into_scratch(mut self) -> Vp8Scratch {
+        let first = self.b.take_buffer();
+        let [p1, p2, p3, p4, p5, p6, p7, p8] = self
+            .partitions
+            .each_mut()
+            .map(ArithmeticDecoder::take_buffer);
+        Vp8Scratch {
+            planes: Default::default(),
+            macroblocks: self.macroblocks,
+            top: self.top,
+            borders: [
+                self.top_border_y,
+                self.left_border_y,
+                self.top_border_u,
+                self.left_border_u,
+                self.top_border_v,
+                self.left_border_v,
+            ],
+            partitions: [first, p1, p2, p3, p4, p5, p6, p7, p8],
+            token_probs: Some(self.token_probs),
         }
     }
 
@@ -368,8 +455,10 @@ impl<R: Read> Vp8Decoder<R> {
 
     fn init_partitions(&mut self, n: usize) -> Result<(), DecodingError> {
         if n > 1 {
-            let mut sizes = vec![0; 3 * n - 3];
-            self.r.read_exact(sizes.as_mut_slice())?;
+            // photo-gallery: on the stack (at most 7 sizes of 3 bytes; upstream: a `Vec`).
+            let mut sizes = [0; 21];
+            let sizes = &mut sizes[..3 * n - 3];
+            self.r.read_exact(sizes)?;
 
             for (i, s) in sizes.chunks(3).enumerate() {
                 let size = { s }
@@ -377,18 +466,39 @@ impl<R: Read> Vp8Decoder<R> {
                     .expect("Reading from &[u8] can't fail and the chunk is complete");
 
                 let size = size as usize;
-                let mut buf = vec![[0; 4]; size.div_ceil(4)];
+                // photo-gallery: in the partition's kept buffer.
+                let mut buf = self.partitions[i].take_buffer();
+                refill(&mut buf, size.div_ceil(4), [0; 4]);
                 let bytes: &mut [u8] = buf.as_mut_slice().as_flattened_mut();
                 self.r.read_exact(&mut bytes[..size])?;
                 self.partitions[i].init(buf, size)?;
             }
         }
 
-        let mut buf = Vec::new();
-        self.r.read_to_end(&mut buf)?;
-        let size = buf.len();
-        let mut chunks = vec![[0; 4]; size.div_ceil(4)];
-        chunks.as_mut_slice().as_flattened_mut()[..size].copy_from_slice(&buf);
+        // photo-gallery: the rest of the data read straight into the last partition's kept buffer, as
+        // `read_to_end` reads (to the end, retrying when interrupted), instead of into a new `Vec` then copied
+        // into another. The bytes past the data are zero, as upstream's are.
+        let mut chunks = self.partitions[n - 1].take_buffer();
+        chunks.clear();
+        let mut size = 0;
+        loop {
+            if size == 4 * chunks.len() {
+                let grown = (chunks.len() * 2).max(8 * 1024);
+                chunks.resize(grown, [0; 4]);
+            }
+            match self
+                .r
+                .read(&mut chunks.as_mut_slice().as_flattened_mut()[size..])
+            {
+                Ok(0) => break,
+                Ok(read) => size += read,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        chunks.truncate(size.div_ceil(4));
+        // The bytes past the data zero whatever the reader did with the buffer past what it read.
+        chunks.as_mut_slice().as_flattened_mut()[size..].fill(0);
         self.partitions[n - 1].init(chunks, size)?;
 
         Ok(())
@@ -538,28 +648,34 @@ impl<R: Read> Vp8Decoder<R> {
 
         self.mbwidth = self.frame.width.div_ceil(16);
         self.mbheight = self.frame.height.div_ceil(16);
+        // photo-gallery: one per macroblock, pushed in `decode_frame_`.
+        self.macroblocks
+            .reserve(usize::from(self.mbwidth) * usize::from(self.mbheight));
 
         // defaults are intra mode DC and complexity 0
-        self.top = vec![PreviousMacroBlock::default(); self.mbwidth.into()];
+        // photo-gallery: in the kept buffers (`refill`, as `vec!` would make them).
+        refill(&mut self.top, self.mbwidth.into(), PreviousMacroBlock::default());
         self.left = PreviousMacroBlock::default();
 
-        self.frame.ybuf =
-            vec![0u8; usize::from(self.mbwidth) * 16 * usize::from(self.mbheight) * 16];
-        self.frame.ubuf = vec![0u8; usize::from(self.mbwidth) * 8 * usize::from(self.mbheight) * 8];
-        self.frame.vbuf = vec![0u8; usize::from(self.mbwidth) * 8 * usize::from(self.mbheight) * 8];
+        let (mbw, mbh) = (usize::from(self.mbwidth), usize::from(self.mbheight));
+        refill(&mut self.frame.ybuf, mbw * 16 * mbh * 16, 0u8);
+        refill(&mut self.frame.ubuf, mbw * 8 * mbh * 8, 0u8);
+        refill(&mut self.frame.vbuf, mbw * 8 * mbh * 8, 0u8);
 
-        self.top_border_y = vec![127u8; self.frame.width as usize + 4 + 16];
-        self.left_border_y = vec![129u8; 1 + 16];
+        refill(&mut self.top_border_y, self.frame.width as usize + 4 + 16, 127u8);
+        refill(&mut self.left_border_y, 1 + 16, 129u8);
 
         // 8 pixels per macroblock
-        self.top_border_u = vec![127u8; 8 * self.mbwidth as usize];
-        self.left_border_u = vec![129u8; 1 + 8];
+        refill(&mut self.top_border_u, 8 * self.mbwidth as usize, 127u8);
+        refill(&mut self.left_border_u, 1 + 8, 129u8);
 
-        self.top_border_v = vec![127u8; 8 * self.mbwidth as usize];
-        self.left_border_v = vec![129u8; 1 + 8];
+        refill(&mut self.top_border_v, 8 * self.mbwidth as usize, 127u8);
+        refill(&mut self.left_border_v, 1 + 8, 129u8);
 
         let size = first_partition_size as usize;
-        let mut buf = vec![[0; 4]; size.div_ceil(4)];
+        // photo-gallery: in the first partition's kept buffer.
+        let mut buf = self.b.take_buffer();
+        refill(&mut buf, size.div_ceil(4), [0; 4]);
         let bytes: &mut [u8] = buf.as_mut_slice().as_flattened_mut();
         self.r.read_exact(&mut bytes[..size])?;
 
@@ -1245,11 +1361,20 @@ impl<R: Read> Vp8Decoder<R> {
 
     /// Decodes the current frame
     pub fn decode_frame(r: R) -> Result<Frame, DecodingError> {
-        let decoder = Self::new(r);
-        decoder.decode_frame_()
+        Self::decode_frame_with(r, &mut Vp8Scratch::default())
     }
 
-    fn decode_frame_(mut self) -> Result<Frame, DecodingError> {
+    /// photo-gallery: [`Self::decode_frame`] in kept buffers, which come back to `scratch` whatever happens (the
+    /// frame's planes go with the frame: on an error they are dropped, and the next frame allocates them).
+    pub(crate) fn decode_frame_with(r: R, scratch: &mut Vp8Scratch) -> Result<Frame, DecodingError> {
+        let mut decoder = Self::with_scratch(r, std::mem::take(scratch));
+        let result = decoder.decode_frame_();
+        let frame = std::mem::take(&mut decoder.frame);
+        *scratch = decoder.into_scratch();
+        result.map(|()| frame)
+    }
+
+    fn decode_frame_(&mut self) -> Result<(), DecodingError> {
         self.read_frame_header()?;
 
         for mby in 0..self.mbheight as usize {
@@ -1280,9 +1405,10 @@ impl<R: Read> Vp8Decoder<R> {
                 self.macroblocks.push(mb);
             }
 
-            self.left_border_y = vec![129u8; 1 + 16];
-            self.left_border_u = vec![129u8; 1 + 8];
-            self.left_border_v = vec![129u8; 1 + 8];
+            // photo-gallery: refilled in place (upstream: three new vectors per row).
+            refill(&mut self.left_border_y, 1 + 16, 129u8);
+            refill(&mut self.left_border_u, 1 + 8, 129u8);
+            refill(&mut self.left_border_v, 1 + 8, 129u8);
         }
 
         //do loop filtering
@@ -1293,7 +1419,7 @@ impl<R: Read> Vp8Decoder<R> {
             }
         }
 
-        Ok(self.frame)
+        Ok(())
     }
 }
 

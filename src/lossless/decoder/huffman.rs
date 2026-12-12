@@ -20,6 +20,28 @@ enum HuffmanTreeInner {
 #[derive(Clone, Debug)]
 pub(crate) struct HuffmanTree(HuffmanTreeInner);
 
+/// photo-gallery: the vectors trees are built in, kept from one tree to the next (and from image to image): a tree
+/// is given back with [`HuffmanTree::recycle`]. Upstream allocates each of these new.
+#[derive(Debug, Default)]
+pub(crate) struct HuffmanPools {
+    tables: Vec<Vec<u16>>,
+}
+
+impl HuffmanPools {
+    /// A vector of `len` zeros (upstream: `vec![0; len]`).
+    fn table(&mut self, len: usize) -> Vec<u16> {
+        let mut table = self.tables.pop().unwrap_or_default();
+        table.clear();
+        table.resize(len, 0);
+        table
+    }
+
+    /// Free the vectors that hold more than `bytes`.
+    pub(crate) fn trim(&mut self, bytes: usize) {
+        self.tables.retain(|v| v.capacity() * 2 <= bytes);
+    }
+}
+
 impl Default for HuffmanTree {
     fn default() -> Self {
         Self(HuffmanTreeInner::Single(0))
@@ -43,7 +65,11 @@ impl HuffmanTree {
 
     /// Builds a tree implicitly, just from code lengths
     #[allow(clippy::needless_range_loop)]
-    pub(crate) fn build_implicit(code_lengths: Vec<u16>) -> Result<Self, DecodingError> {
+    // photo-gallery: in vectors from `pools` (upstream allocates them new).
+    pub(crate) fn build_implicit(
+        code_lengths: &[u16],
+        pools: &mut HuffmanPools,
+    ) -> Result<Self, DecodingError> {
         // Count symbols and build histogram
         let mut num_symbols = 0;
         let mut histogram = [0; MAX_ALLOWED_CODE_LENGTH + 1];
@@ -88,11 +114,11 @@ impl HuffmanTree {
         let table_bits = (max_length as u16).min(u16::from(MAX_TABLE_BITS));
         let table_size = (1 << table_bits) as usize;
         let table_mask = table_size as u16 - 1;
-        let mut primary_table = vec![0; table_size];
+        let mut primary_table = pools.table(table_size);
 
         // Sort the symbols by code length.
         let mut next_index = offsets;
-        let mut sorted_symbols = vec![0u16; code_lengths.len()];
+        let mut sorted_symbols = pools.table(code_lengths.len());
         for symbol in 0..code_lengths.len() {
             let length = code_lengths[symbol];
             sorted_symbols[next_index[length as usize]] = symbol as u16;
@@ -126,7 +152,7 @@ impl HuffmanTree {
         }
 
         // Populate the secondary decoding table.
-        let mut secondary_table = Vec::new();
+        let mut secondary_table = pools.table(0);
         if max_length > primary_table_bits {
             let mut subtable_start = 0;
             let mut subtable_prefix = !0;
@@ -162,6 +188,8 @@ impl HuffmanTree {
             }
         }
 
+        pools.tables.push(sorted_symbols);
+
         // Ensure indexes into the secondary table fit in 12 bits.
         assert!(secondary_table.len() <= 4096);
 
@@ -176,12 +204,29 @@ impl HuffmanTree {
         Self(HuffmanTreeInner::Single(symbol))
     }
 
-    pub(crate) fn build_two_node(zero: u16, one: u16) -> Self {
+    // photo-gallery: in vectors from `pools`.
+    pub(crate) fn build_two_node(zero: u16, one: u16, pools: &mut HuffmanPools) -> Self {
+        let mut primary_table = pools.table(2);
+        primary_table[0] = (1 << 12) | zero;
+        primary_table[1] = (1 << 12) | one;
         Self(HuffmanTreeInner::Tree {
-            primary_table: vec![(1 << 12) | zero, (1 << 12) | one],
+            primary_table,
             table_mask: 0x1,
-            secondary_table: Vec::new(),
+            secondary_table: pools.table(0),
         })
+    }
+
+    /// photo-gallery: give the tree's vectors back to `pools`.
+    pub(crate) fn recycle(self, pools: &mut HuffmanPools) {
+        if let HuffmanTreeInner::Tree {
+            primary_table,
+            secondary_table,
+            ..
+        } = self.0
+        {
+            pools.tables.push(primary_table);
+            pools.tables.push(secondary_table);
+        }
     }
 
     pub(crate) const fn is_single_node(&self) -> bool {

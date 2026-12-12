@@ -12,6 +12,8 @@ extern crate test;
 pub use decoder::{DecodingError, LoopCount, UpsamplingMethod, WebPDecodeOptions, WebPDecoder};
 pub use encoder::{ColorType, EncodingError, WebPEncoder};
 pub use lossless::EncoderParams;
+// photo-gallery: decoder buffers kept from one image to the next.
+pub use self::decoder::Scratch;
 
 mod alpha_blending;
 mod decoder;

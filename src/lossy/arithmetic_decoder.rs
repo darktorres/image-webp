@@ -37,7 +37,9 @@ impl<T: Default> BitResult<T> {
 
 #[cfg_attr(test, derive(Debug))]
 pub(crate) struct ArithmeticDecoder {
-    chunks: Box<[[u8; 4]]>,
+    // photo-gallery: a `Vec` (upstream: a boxed slice, made from the buffer with `into_boxed_slice`, which
+    // reallocates it), so that the buffer can be kept for the next image (`take_buffer`, `with_buffer`).
+    chunks: Vec<[u8; 4]>,
     state: State,
     final_bytes: [u8; 3],
     final_bytes_remaining: i8,
@@ -68,11 +70,26 @@ impl ArithmeticDecoder {
             bit_count: -8,
         };
         ArithmeticDecoder {
-            chunks: Box::new([]),
+            chunks: Vec::new(),
             state,
             final_bytes: [0; 3],
             final_bytes_remaining: Self::FINAL_BYTES_REMAINING_EOF,
         }
+    }
+
+    /// photo-gallery: [`Self::new`] holding a buffer kept from an earlier decoder ([`Self::take_buffer`]),
+    /// emptied, for the next [`Self::init`].
+    pub(crate) fn with_buffer(mut buffer: Vec<[u8; 4]>) -> ArithmeticDecoder {
+        buffer.clear();
+        let mut decoder = Self::new();
+        decoder.chunks = buffer;
+        decoder
+    }
+
+    /// photo-gallery: the buffer, to be filled for [`Self::init`] or kept for another decoder. The decoder is left
+    /// without data, as a new one is.
+    pub(crate) fn take_buffer(&mut self) -> Vec<[u8; 4]> {
+        std::mem::take(&mut self.chunks)
     }
 
     pub(crate) fn init(&mut self, mut buf: Vec<[u8; 4]>, len: usize) -> Result<(), DecodingError> {
@@ -94,7 +111,7 @@ impl ArithmeticDecoder {
             num_bytes_popped as i8
         };
 
-        let chunks = buf.into_boxed_slice();
+        let chunks = buf;
         let state = State {
             chunk_index: 0,
             value: 0,
